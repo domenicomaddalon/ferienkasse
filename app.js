@@ -1,11 +1,12 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm';
 import { SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY } from './supabase/project-config.js';
+import { createReportPdf } from './report-pdf.js?v=134';
 const client=createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,{auth:{flowType:'implicit',storageKey:'ferienkasse.v1.3.auth.test',detectSessionInUrl:true}});
 const $=id=>document.getElementById(id);
 let selected=null, people=[], editingExpenseId=null, splits=[], payments=[], categories=[], rates=[];
 let realtimeChannel=null,realtimeTripId=null,realtimeTimer=null,realtimeLoading=false,realtimeQueued=false;
 
-let activeView='expenses',reportExpenses=[];
+let activeView='expenses',reportExpenses=[],reportTripId=null,pdfUrl=null,pdfFile=null;
 function showView(view){
  if(!['expenses','new','balances','payments','people','categories','rates'].includes(view))return;
  activeView=view;
@@ -20,8 +21,8 @@ for(const button of document.querySelectorAll('[data-view]'))button.addEventList
 showView('expenses');
 $('newExpense').addEventListener('click',()=>showView('new'));
 $('toggleExpenses').addEventListener('click',()=>{const list=$('expenses');list.hidden=!list.hidden;$('toggleExpenses').textContent=list.hidden?'Erfasste Ausgaben anzeigen':'Erfasste Ausgaben ausblenden';$('toggleExpenses').setAttribute('aria-expanded',String(!list.hidden));});
-function printReport(){
- if(!selected)return;
+function buildReport(){
+ if(!selected||reportTripId!==selected.id)throw new Error('Reisedaten sind noch nicht vollständig geladen. Bitte kurz warten oder die Reise neu öffnen.');
  const area=$('printArea');area.replaceChildren();
  const add=(tag,value,parent=area,cls='')=>{const el=document.createElement(tag);el.textContent=String(value);if(cls)el.className=cls;parent.append(el);return el;};
  const money=c=>(c/100).toLocaleString('de-CH',{minimumFractionDigits:2,maximumFractionDigits:2})+' '+selected.currency;
@@ -69,7 +70,7 @@ function printReport(){
   }
   const rows=add('div','',section,'report-chart-rows');
   entries.forEach(([label,value],i)=>{
-   const row=add('div','',rows,'report-chart-row');
+   const row=add('div','',rows,'report-chart-row');row.dataset.amount=String(value);
    const top=add('div','',row,'report-chart-label');
    const left=add('span',label,top);
    left.style.borderLeft='9px solid '+colors[i%colors.length];left.style.paddingLeft='7px';
@@ -114,9 +115,32 @@ function printReport(){
  table(['Überweisung','Betrag'],suggested);
  add('h2','Bereits erfasste Ausgleichszahlungen');
  table(['Datum','Von','An','Betrag'],payments.map(p=>[p.paid_on,name(p.from_person_id),name(p.to_person_id),money(p.amount_cents)]));
- window.print();
+ return area;
 }
-$('pdfBtn').addEventListener('click',printReport);
+function clearPdf(){
+ if(pdfUrl)URL.revokeObjectURL(pdfUrl);
+ pdfUrl=null;pdfFile=null;
+ $('pdfActions').hidden=true;$('pdfStatus').textContent='';
+ $('pdfOpen').removeAttribute('href');$('pdfDownload').removeAttribute('href');
+}
+function exportReport(){
+ clearPdf();
+ try{
+  const blob=createReportPdf(buildReport());
+  const safeName=selected.name.replace(/[\x00-\x1f<>:"/\\|?*]/g,'_').slice(0,100).trim()||'Reise';
+  const filename='Ferienkasse-'+safeName+'.pdf';
+  pdfUrl=URL.createObjectURL(blob);
+  $('pdfOpen').href=pdfUrl;$('pdfDownload').href=pdfUrl;$('pdfDownload').download=filename;
+  try{pdfFile=new File([blob],filename,{type:'application/pdf'});}catch{pdfFile=null;}
+  let canShare=false;try{canShare=!!(pdfFile&&navigator.canShare&&navigator.share&&navigator.canShare({files:[pdfFile]}));}catch{}
+  $('pdfShare').hidden=!canShare;
+  $('pdfActions').hidden=false;$('pdfStatus').textContent='PDF erstellt. Du kannst die Datei öffnen, speichern oder (falls verfügbar) teilen.';
+ }catch(error){clearPdf();$('pdfStatus').textContent='PDF-Erstellung fehlgeschlagen: '+error.message+' – alternativ kannst du die Druckfunktion verwenden.';console.error(error);}
+}
+$('pdfBtn').addEventListener('click',exportReport);
+$('pdfPrint').addEventListener('click',()=>{try{buildReport();window.print();}catch(error){$('pdfStatus').textContent=error.message;}});
+$('pdfShare').addEventListener('click',async()=>{try{if(pdfFile)await navigator.share({files:[pdfFile]});}catch(error){if(error.name!=='AbortError')$('pdfStatus').textContent='Teilen nicht möglich. Bitte PDF öffnen oder speichern.';}});
+
 
 
 /* v20: sichere lokale Vorschau von 1.2.1-JSON; keine Datenbank-Schreibzugriffe */
@@ -193,8 +217,8 @@ $('importExecute').addEventListener('click',async()=>{
 const invitationToken=new URLSearchParams(location.search).get('invite');
 const invitationUrl=()=>new URL('./auth.html'+(invitationToken?'?invite='+encodeURIComponent(invitationToken):''),location.href).href;
 const status=message=>{$('status').textContent=message;};
-const showSignedOut=()=>{stopRealtime();selected=null;people=[];splits=[];payments=[];categories=[];rates=[];reportExpenses=[];$('trips').replaceChildren();$('account').textContent='Nicht angemeldet.';for(const id of ['workspace','results','detail','migration'])$(id).hidden=true;$('login').hidden=false;$('logout').hidden=true;status('Bitte anmelden.');};
-function showTripOverview(){stopRealtime();selected=null;$('detail').hidden=true;$('workspace').hidden=false;$('results').hidden=false;document.querySelector('#workspace details').open=false;window.scrollTo({top:0,behavior:'smooth'});}
+const showSignedOut=()=>{clearPdf();reportTripId=null;stopRealtime();selected=null;people=[];splits=[];payments=[];categories=[];rates=[];reportExpenses=[];$('trips').replaceChildren();$('account').textContent='Nicht angemeldet.';for(const id of ['workspace','results','detail','migration'])$(id).hidden=true;$('login').hidden=false;$('logout').hidden=true;status('Bitte anmelden.');};
+function showTripOverview(){clearPdf();reportTripId=null;stopRealtime();selected=null;$('detail').hidden=true;$('workspace').hidden=false;$('results').hidden=false;document.querySelector('#workspace details').open=false;window.scrollTo({top:0,behavior:'smooth'});}
 $('backToTrips').addEventListener('click',showTripOverview);
 $('logout').addEventListener('click',async()=>{const button=$('logout');button.disabled=true;try{const {error}=await client.auth.signOut();if(error)throw error;showSignedOut();location.href=invitationUrl();}catch(error){status('Abmelden fehlgeschlagen: '+error.message);}finally{button.disabled=false;}});
 $('login').addEventListener('click',()=>{location.href='./auth.html';});
@@ -272,17 +296,17 @@ async function refresh(){
     try{
      const {data:deleted,error}=await client.from('fk_trips').delete().eq('id',trip.id).eq('owner_id',user.id).select('id');
      if(error)throw error;if(!deleted?.length)throw new Error('Keine Berechtigung oder Reise nicht gefunden.');
-     if(selected?.id===trip.id){stopRealtime();selected=null;$('detail').hidden=true;}
+     if(selected?.id===trip.id){clearPdf();reportTripId=null;stopRealtime();selected=null;$('detail').hidden=true;}
      await refresh();status('Reise „'+trip.name+'“ wurde gelöscht.');
     }catch(error){status('Löschen fehlgeschlagen: '+error.message);remove.disabled=false;}
    });row.append(remove);
   }
  }
  status(data.length+' Reise(n) aus Supabase geladen.');
- if(selected){const match=data.find(t=>t.id===selected.id);if(match)await openTrip(match);else{stopRealtime();$('detail').hidden=true;selected=null;$('workspace').hidden=false;$('results').hidden=false;}}
+ if(selected){const match=data.find(t=>t.id===selected.id);if(match)await openTrip(match);else{clearPdf();reportTripId=null;stopRealtime();$('detail').hidden=true;selected=null;$('workspace').hidden=false;$('results').hidden=false;}}
 }
 async function openTrip(trip){
- if(selected?.id!==trip.id){stopRealtime();resetExpenseEdit();}selected=trip;$('detail').hidden=false;$('workspace').hidden=true;$('results').hidden=true;$('triptitle').textContent=trip.name+' ('+trip.currency+')';
+ if(selected?.id!==trip.id){clearPdf();reportTripId=null;stopRealtime();resetExpenseEdit();}selected=trip;$('detail').hidden=false;$('workspace').hidden=true;$('results').hidden=true;$('triptitle').textContent=trip.name+' ('+trip.currency+')';
  await loadDetail();
  startRealtime(trip.id);
  const {data:{user}}=await client.auth.getUser();$('createInvite').hidden=user?.id!==trip.owner_id;
@@ -298,6 +322,7 @@ async function loadDetail(){
  const sr=await client.from('fk_expense_splits').select('expense_id,person_id,amount_cents').in('expense_id',er.data.length?er.data.map(e=>e.id):['00000000-0000-0000-0000-000000000000']);
  if(sr.error){status('Aufteilungen konnten nicht geladen werden: '+sr.error.message);return;}
  const payResult=await client.from('fk_settlements').select('id,from_person_id,to_person_id,amount_cents,paid_on').eq('trip_id',tripId).order('paid_on',{ascending:false});
+ if(selected?.id!==tripId)return;
  if(payResult.error){status('Zahlungen konnten nicht geladen werden: '+payResult.error.message);return;}
  payments=payResult.data;splits=sr.data;people=pr.data;reportExpenses=er.data;categories=cr.data;rates=rr.data;renderCategories();renderRates();$('people').replaceChildren();$('payer').replaceChildren();$('splitPeople').replaceChildren();
  for(const p of people){line($('people'),p.name);const option=document.createElement('option');option.value=p.id;option.textContent=p.name;$('payer').append(option);}
@@ -344,7 +369,7 @@ async function loadDetail(){
  row.append(edit,del);
 }
  if(!er.data.length)line($('expenses'),'Noch keine Ausgaben erfasst.');
- renderBalances(er.data);
+ renderBalances(er.data);reportTripId=tripId;
  $('expensesave').disabled=!people.length;
  status('Reisedaten aus Supabase geladen.');
 }
@@ -591,3 +616,4 @@ async function init(){
 }
 client.auth.onAuthStateChange(event=>{if(event==='SIGNED_OUT')showSignedOut();});
 init().catch(error=>status('Initialisierung fehlgeschlagen: '+error.message));
+
